@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "beyondtrust-epm": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/ABSOLUTE/PATH/TO/btepmmcp",
+        "run",
+        "bt_epm_mcpv1.py"
+      ],
+      "env": {
+        "BT_EPM_BASE_URL": "https://YOUR-SUBDOMAIN-services.pm.beyondtrustcloud.com",
+        "BT_EPM_CLIENT_ID": "your-client-id-guid-here",
+        "BT_EPM_CLIENT_SECRET": "your-client-secret-here"
+      }
+    }
+  }
+}

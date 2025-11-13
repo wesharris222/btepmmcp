@@ -1,0 +1,11 @@
+[project]
+name = "epm"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "httpx>=0.28.1",
+    "mcp>=1.21.0",
+    "pefile>=2023.2.7",
+]
