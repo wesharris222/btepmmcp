@@ -9,13 +9,33 @@ import os
 import sys
 import json
 import hashlib
+import signal
 from datetime import datetime, timedelta
 from pathlib import Path
+
+# ----------------------------
+# SIGNAL HANDLING & CLEANUP
+# ----------------------------
+shutdown_event = asyncio.Event()
+
+def signal_handler(signum, frame):
+    """Handle shutdown signals gracefully"""
+    print(f"\nReceived signal {signum}, shutting down...", file=sys.stderr)
+    shutdown_event.set()
+
+# Register signal handlers for graceful shutdown
+signal.signal(signal.SIGINT, signal_handler)   # Ctrl+C
+signal.signal(signal.SIGTERM, signal_handler)  # Termination signal
+if sys.platform == "win32":
+    # Windows-specific signals
+    signal.signal(signal.SIGBREAK, signal_handler)  # Ctrl+Break
+
 # ----------------------------
 # FILE OUTPUT CONFIGURATION
 # ----------------------------
 OUTPUT_DIR = Path("C:/MCP/EPM/mcp_output")
 OUTPUT_DIR.mkdir(exist_ok=True)
+
 def save_query_results(query_name: str, arguments: dict, result: dict):
     """Save query results to JSON files"""
     timestamp = datetime.now().isoformat()
@@ -293,6 +313,7 @@ def inspect_file_properties(file_path: str) -> dict:
 # INITIALIZATION & CLIENT
 # ----------------------------
 print("Starting BeyondTrust EPM MCP Server...\n", file=sys.stderr)
+
 class BeyondTrustEpmClient:
     def __init__(self, base_url: str, client_id: str, client_secret: str):
         # EPM API URL format: https://[subdomain]-services.pm.beyondtrustcloud.com
@@ -302,8 +323,12 @@ class BeyondTrustEpmClient:
         self.http_client = httpx.AsyncClient(timeout=30.0)
         self.access_token: Optional[str] = None
         self.token_expires_at: Optional[datetime] = None
+        self._closed = False
         print(f"Initialized EPM client for {self.base_url}", file=sys.stderr)
+    
     async def _authenticate(self):
+        if self._closed:
+            raise RuntimeError("Client is closed")
         if self.access_token and self.token_expires_at and datetime.now() < self.token_expires_at - timedelta(minutes=5):
             return
         # EPM uses OAuth 2.0 client credentials flow
@@ -324,7 +349,10 @@ class BeyondTrustEpmClient:
         except Exception as e:
             print(f"✗ EPM Auth failed: {e}", file=sys.stderr)
             raise
+    
     async def _request(self, method, path, **kwargs):
+        if self._closed:
+            raise RuntimeError("Client is closed")
         await self._authenticate()
         # EPM Management API base path
         # PolicyEditor endpoints use /management-api/PolicyEditor/v3 (no /v1)
@@ -347,18 +375,33 @@ class BeyondTrustEpmClient:
         except httpx.HTTPStatusError as e:
             print(f"HTTP Error: {e.response.status_code} - {e.response.text}", file=sys.stderr)
             raise
+    
     async def get(self, path, **kwargs):
         return await self._request("GET", path, **kwargs)
+    
     async def post(self, path, **kwargs):
         return await self._request("POST", path, **kwargs)
+    
     async def put(self, path, **kwargs):
         return await self._request("PUT", path, **kwargs)
+    
     async def patch(self, path, **kwargs):
         return await self._request("PATCH", path, **kwargs)
+    
     async def delete(self, path, **kwargs):
         return await self._request("DELETE", path, **kwargs)
+    
     async def close(self):
-        await self.http_client.aclose()
+        """Close the HTTP client and cleanup resources"""
+        if not self._closed:
+            print("Closing EPM client...", file=sys.stderr)
+            self._closed = True
+            try:
+                await self.http_client.aclose()
+                print("✓ EPM client closed", file=sys.stderr)
+            except Exception as e:
+                print(f"Error closing EPM client: {e}", file=sys.stderr)
+
 # ----------------------------
 # MCP Server Setup
 # ----------------------------
@@ -383,6 +426,7 @@ def get_client() -> BeyondTrustEpmClient:
             raise ValueError(error_msg)
         bt_client = BeyondTrustEpmClient(base_url, client_id, client_secret)
     return bt_client
+
 # ----------------------------
 # LIST RESOURCES
 # ----------------------------
@@ -438,6 +482,7 @@ async def list_resources() -> list[Resource]:
             description="List admin access requests"
         ),
     ]
+
 @app.read_resource()
 async def read_resource(uri: str) -> str:
     print(f"Reading resource: {uri}", file=sys.stderr)
@@ -461,6 +506,7 @@ async def read_resource(uri: str) -> str:
     else:
         raise ValueError(f"Unknown URI: {uri}")
     return json.dumps(result, indent=2)
+
 # ----------------------------
 # LIST TOOLS & CALLING TOOLS
 # ----------------------------
@@ -793,6 +839,7 @@ async def list_tools() -> list[Tool]:
             }
         ),
     ]
+
 @app.call_tool()
 async def call_tool(name: str, arguments: Any) -> list[TextContent]:
     client = get_client()
@@ -1241,18 +1288,89 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
         import traceback
         traceback.print_exc(file=sys.stderr)
         return [TextContent(type="text", text=json.dumps(error_result, indent=2))]
+
 # ----------------------------
 # MAIN RUN
 # ----------------------------
 async def main():
-    async with stdio_server() as (read, write):
-        await app.run(read, write, app.create_initialization_options())
+    """Main entry point with proper cleanup"""
+    client = None
+    try:
+        # Create stdio server context
+        async with stdio_server() as (read, write):
+            # Initialize client
+            client = get_client()
+            
+            # Create task for running the server
+            server_task = asyncio.create_task(
+                app.run(read, write, app.create_initialization_options())
+            )
+            
+            # Create task for shutdown monitoring
+            shutdown_task = asyncio.create_task(shutdown_event.wait())
+            
+            # Wait for either server completion or shutdown signal
+            done, pending = await asyncio.wait(
+                [server_task, shutdown_task],
+                return_when=asyncio.FIRST_COMPLETED
+            )
+            
+            # Cancel any pending tasks
+            for task in pending:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            
+            # Check if server task completed with an error
+            if server_task in done:
+                try:
+                    server_task.result()
+                except Exception as e:
+                    print(f"Server error: {e}", file=sys.stderr)
+                    raise
+                    
+    except KeyboardInterrupt:
+        print("\nShutdown requested via keyboard interrupt", file=sys.stderr)
+    except Exception as e:
+        print(f"EPM server error: {e}", file=sys.stderr)
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+    finally:
+        # Cleanup
+        print("Performing cleanup...", file=sys.stderr)
+        if client is not None:
+            try:
+                await client.close()
+            except Exception as e:
+                print(f"Error during client cleanup: {e}", file=sys.stderr)
+        
+        # Cancel all remaining tasks
+        tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        if tasks:
+            print(f"Cancelling {len(tasks)} remaining tasks...", file=sys.stderr)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        
+        print("✓ Cleanup complete, exiting", file=sys.stderr)
+
 if __name__ == "__main__":
     print("Starting EPM server...", file=sys.stderr)
     try:
+        if sys.platform == "win32":
+            # Windows-specific event loop policy for better compatibility
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+        
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("EPM server stopped by user", file=sys.stderr)
+        print("\nEPM server stopped by user", file=sys.stderr)
     except Exception as e:
-        print(f"EPM server error: {e}", file=sys.stderr)
-        raise
+        print(f"Fatal error: {e}", file=sys.stderr)
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        sys.exit(1)
+    finally:
+        print("EPM server shutdown complete", file=sys.stderr)
+        sys.exit(0)
