@@ -54,7 +54,8 @@ def inspect_file_properties(file_path: str) -> dict:
     if not path.is_file():
         raise ValueError(f"Path is not a file: {file_path}")
     
-    result = {
+    # Temporary raw result for parsing
+    raw_result = {
         "file_name": path.name,
         "file_path": str(path.absolute()),
         "file_size": path.stat().st_size,
@@ -65,10 +66,10 @@ def inspect_file_properties(file_path: str) -> dict:
     try:
         with open(path, 'rb') as f:
             data = f.read()
-            result["sha256"] = hashlib.sha256(data).hexdigest().upper()
-            result["sha1"] = hashlib.sha1(data).hexdigest().upper()
+            raw_result["sha256"] = hashlib.sha256(data).hexdigest().upper()
+            raw_result["sha1"] = hashlib.sha1(data).hexdigest().upper()
     except Exception as e:
-        result["hash_error"] = f"Failed to calculate hashes: {str(e)}"
+        raw_result["hash_error"] = f"Failed to calculate hashes: {str(e)}"
     
     # Extract PE metadata for Windows executables (works on any OS)
     pe_extensions = ['.exe', '.dll', '.sys', '.cpl', '.ocx', '.msi']
@@ -90,23 +91,23 @@ def inspect_file_properties(file_path: str) -> dict:
                                         value_str = value.decode('utf-8', errors='ignore')
                                         
                                         if key_str == 'ProductName':
-                                            result['product_name'] = value_str
+                                            raw_result['raw_product_name'] = value_str
                                         elif key_str == 'ProductVersion':
-                                            result['product_version'] = value_str
+                                            raw_result['raw_product_version'] = value_str
                                         elif key_str == 'FileVersion':
-                                            result['file_version'] = value_str
+                                            raw_result['raw_file_version'] = value_str
                                         elif key_str == 'CompanyName':
-                                            result['publisher'] = value_str
+                                            raw_result['raw_company_name'] = value_str
                                         elif key_str == 'FileDescription':
-                                            result['file_description'] = value_str
+                                            raw_result['raw_file_description'] = value_str
                                         elif key_str == 'OriginalFilename':
-                                            result['original_filename'] = value_str
+                                            raw_result['raw_original_filename'] = value_str
                                         elif key_str == 'InternalName':
-                                            result['internal_name'] = value_str
+                                            raw_result['raw_internal_name'] = value_str
                                         elif key_str == 'LegalCopyright':
-                                            result['copyright'] = value_str
+                                            raw_result['raw_copyright'] = value_str
                 except Exception as e:
-                    result['version_info_error'] = f"Could not parse version info: {str(e)}"
+                    raw_result['version_info_error'] = f"Could not parse version info: {str(e)}"
             
             # Extract fixed file info (numeric versions)
             if hasattr(pe, 'VS_FIXEDFILEINFO'):
@@ -115,20 +116,176 @@ def inspect_file_properties(file_path: str) -> dict:
                     file_ver = f"{fixed_info.FileVersionMS >> 16}.{fixed_info.FileVersionMS & 0xFFFF}.{fixed_info.FileVersionLS >> 16}.{fixed_info.FileVersionLS & 0xFFFF}"
                     prod_ver = f"{fixed_info.ProductVersionMS >> 16}.{fixed_info.ProductVersionMS & 0xFFFF}.{fixed_info.ProductVersionLS >> 16}.{fixed_info.ProductVersionLS & 0xFFFF}"
                     
-                    if 'file_version' not in result:
-                        result['file_version'] = file_ver
-                    if 'product_version' not in result:
-                        result['product_version'] = prod_ver
+                    if 'raw_file_version' not in raw_result:
+                        raw_result['raw_file_version'] = file_ver
+                    if 'raw_product_version' not in raw_result:
+                        raw_result['raw_product_version'] = prod_ver
                 except Exception as e:
-                    result['fixed_info_error'] = f"Could not parse fixed info: {str(e)}"
+                    raw_result['fixed_info_error'] = f"Could not parse fixed info: {str(e)}"
             
             pe.close()
-            result['pe_parsed'] = True
+            raw_result['pe_parsed'] = True
             
         except ImportError:
-            result['pe_parsing_error'] = "pefile library not installed - install with: pip install pefile"
+            raw_result['pe_parsing_error'] = "pefile library not installed - install with: pip install pefile"
         except Exception as e:
-            result['pe_parsing_error'] = f"Could not parse PE file: {str(e)}"
+            raw_result['pe_parsing_error'] = f"Could not parse PE file: {str(e)}"
+    
+    # Now map to EPM application definition criteria
+    epm_mapped = {}
+    unused_metadata = {}
+    
+    # FileName - EPM criterion
+    if "file_name" in raw_result:
+        epm_mapped["FileName"] = {
+            "value": raw_result["file_name"],
+            "epm_field": "file_name",
+            "compatible_match_types": ["Exact", "Contains", "StartsWith", "EndsWith"],
+            "recommended_match_type": "Exact",
+            "case_sensitive_supported": True
+        }
+    
+    # Publisher - EPM criterion (maps to CompanyName)
+    if "raw_company_name" in raw_result:
+        epm_mapped["Publisher"] = {
+            "value": raw_result["raw_company_name"],
+            "epm_field": "publisher",
+            "compatible_match_types": ["Exact", "Contains", "StartsWith", "EndsWith"],
+            "recommended_match_type": "Contains",
+            "case_sensitive_supported": True
+        }
+    
+    # ProductName - EPM criterion
+    if "raw_product_name" in raw_result:
+        epm_mapped["ProductName"] = {
+            "value": raw_result["raw_product_name"],
+            "epm_field": "product_name",
+            "compatible_match_types": ["Exact", "Contains", "StartsWith", "EndsWith"],
+            "recommended_match_type": "Contains",
+            "case_sensitive_supported": True
+        }
+    
+    # FileHashSHA256 - EPM criterion
+    if "sha256" in raw_result:
+        epm_mapped["FileHashSHA256"] = {
+            "value": raw_result["sha256"],
+            "epm_field": "file_hash_sha256",
+            "compatible_match_types": ["Exact"],
+            "recommended_match_type": "Exact",
+            "case_sensitive_supported": False,
+            "note": "Hash matching is always exact"
+        }
+    
+    # FileHashSHA1 - EPM criterion
+    if "sha1" in raw_result:
+        epm_mapped["FileHashSHA1"] = {
+            "value": raw_result["sha1"],
+            "epm_field": "file_hash_sha1",
+            "compatible_match_types": ["Exact"],
+            "recommended_match_type": "Exact",
+            "case_sensitive_supported": False,
+            "note": "Hash matching is always exact"
+        }
+    
+    # MinFileVersion / MaxFileVersion - EPM criteria
+    if "raw_file_version" in raw_result:
+        epm_mapped["FileVersion"] = {
+            "value": raw_result["raw_file_version"],
+            "epm_field": "min_file_version / max_file_version",
+            "compatible_match_types": ["Version Range"],
+            "recommended_match_type": "Version Range",
+            "note": "Use as min_file_version or max_file_version in create_policy_application"
+        }
+    
+    # MinProductVersion / MaxProductVersion - EPM criteria
+    if "raw_product_version" in raw_result:
+        epm_mapped["ProductVersion"] = {
+            "value": raw_result["raw_product_version"],
+            "epm_field": "min_product_version / max_product_version",
+            "compatible_match_types": ["Version Range"],
+            "recommended_match_type": "Version Range",
+            "note": "Use as min_product_version or max_product_version in create_policy_application"
+        }
+    
+    # Unused metadata (informational only, not mappable to EPM criteria)
+    if "raw_file_description" in raw_result:
+        unused_metadata["FileDescription"] = {
+            "value": raw_result["raw_file_description"],
+            "reason": "Not directly mappable to EPM application definition criteria"
+        }
+    
+    if "raw_original_filename" in raw_result:
+        unused_metadata["OriginalFilename"] = {
+            "value": raw_result["raw_original_filename"],
+            "reason": "Not directly mappable - use FileName instead"
+        }
+    
+    if "raw_internal_name" in raw_result:
+        unused_metadata["InternalName"] = {
+            "value": raw_result["raw_internal_name"],
+            "reason": "Not directly mappable to EPM application definition criteria"
+        }
+    
+    if "raw_copyright" in raw_result:
+        unused_metadata["LegalCopyright"] = {
+            "value": raw_result["raw_copyright"],
+            "reason": "Not directly mappable to EPM application definition criteria"
+        }
+    
+    if "file_path" in raw_result:
+        unused_metadata["FilePath"] = {
+            "value": raw_result["file_path"],
+            "reason": "Informational only - EPM uses FileName, not full path"
+        }
+    
+    if "file_size" in raw_result:
+        unused_metadata["FileSize"] = {
+            "value": raw_result["file_size"],
+            "reason": "Not supported as EPM application definition criterion"
+        }
+    
+    if "file_extension" in raw_result:
+        unused_metadata["FileExtension"] = {
+            "value": raw_result["file_extension"],
+            "reason": "Use Type parameter in create_policy_application instead (e.g., 'exe', 'msi')"
+        }
+    
+    # Include errors if any
+    if "hash_error" in raw_result:
+        unused_metadata["HashError"] = {
+            "value": raw_result["hash_error"],
+            "reason": "Error during hash calculation"
+        }
+    
+    if "pe_parsing_error" in raw_result:
+        unused_metadata["PEParsingError"] = {
+            "value": raw_result["pe_parsing_error"],
+            "reason": "Error during PE file parsing"
+        }
+    
+    if "version_info_error" in raw_result:
+        unused_metadata["VersionInfoError"] = {
+            "value": raw_result["version_info_error"],
+            "reason": "Error parsing version information"
+        }
+    
+    if "fixed_info_error" in raw_result:
+        unused_metadata["FixedInfoError"] = {
+            "value": raw_result["fixed_info_error"],
+            "reason": "Error parsing fixed file info"
+        }
+    
+    # Build final structured result
+    result = {
+        "epm_application_criteria": epm_mapped,
+        "unused_metadata": unused_metadata,
+        "summary": {
+            "inspected_file": raw_result.get("file_path", file_path),
+            "usable_criteria_count": len(epm_mapped),
+            "unused_metadata_count": len(unused_metadata),
+            "pe_file_parsed": raw_result.get("pe_parsed", False)
+        }
+    }
     
     return result
 
@@ -898,8 +1055,13 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
             msg = {
                 "status": "success",
                 "saved_to": output_file,
-                "file_properties": result,
-                "usage_hint": "You can now use these properties with create_policy_application tool. Common fields: file_name, publisher, product_name, file_version, product_version, sha256, sha1"
+                "inspection_result": result,
+                "usage_instructions": {
+                    "description": "File inspection completed with EPM-mapped criteria",
+                    "how_to_use": "Use the 'epm_application_criteria' fields directly with create_policy_application tool",
+                    "example": "For FileName criterion, use: file_name='value', file_name_match_type='Exact'",
+                    "note": "Each criterion shows compatible_match_types and recommended_match_type"
+                }
             }
             
             return [TextContent(type="text", text=json.dumps(msg, indent=2))]
